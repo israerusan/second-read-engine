@@ -1,0 +1,11 @@
+# Build- and test-time only. NONE of this is shipped inside the binary.
+#
+# huggingface_hub is here rather than in requirements.txt on purpose: the weights are
+# fetched at BUILD time and bundled with --add-data. The engine has no network code at
+# all, and keeping the HTTP client out of the runtime set is what makes that checkable.
+-r requirements.txt
+
+pyinstaller==6.21.0
+pyinstaller-hooks-contrib>=2026.6
+huggingface_hub>=1.0
+pytest>=8

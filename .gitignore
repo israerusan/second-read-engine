@@ -1,0 +1,22 @@
+# The model weights are fetched at BUILD time (tools/fetch_model.py) and bundled into
+# the binary. They are ~22 MB of someone else's Apache-2.0 artifact — pin the revision,
+# do not vendor the bytes.
+/assets/
+
+# PyInstaller
+/build/
+/dist/
+*.spec.bak
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+.coverage
+
+# OS
+.DS_Store
+Thumbs.db

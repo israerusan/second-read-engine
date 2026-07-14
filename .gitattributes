@@ -1,0 +1,6 @@
+# LF everywhere, on every platform.
+#
+# This repo's whole job is byte-level agreement between a Python chunker and a JavaScript
+# one. The fixtures under tests/fixtures/ are the contract between them, and a Windows
+# checkout that silently rewrote them to CRLF would be a genuinely confusing way to fail.
+* text=auto eol=lf

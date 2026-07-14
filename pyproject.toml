@@ -1,0 +1,35 @@
+[project]
+name = "second-read-engine"
+version = "1.0.0"
+description = "The Second Read semantic engine: a local, offline, stdio JSON-RPC embedder and vector index."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+dependencies = [
+    "numpy>=2.0,<3",
+    "tokenizers==0.23.1",
+    "onnxruntime==1.27.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    "onnxruntime==1.23.2; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+]
+
+[project.optional-dependencies]
+build = ["pyinstaller==6.21.0", "pyinstaller-hooks-contrib>=2026.6", "huggingface_hub>=1.0", "pytest>=8"]
+
+[project.scripts]
+embed-sidecar = "sidecar.__main__:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q --strict-markers"
+filterwarnings = ["error::DeprecationWarning:sidecar.*"]

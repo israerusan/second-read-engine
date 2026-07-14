@@ -1,0 +1,14 @@
+# Runtime dependencies — everything that ends up inside the shipped binary.
+#
+# Deliberately absent: torch, transformers, sentence-transformers, optimum, fastembed
+# (which downloads weights from HF at first use — a direct violation of "no network"),
+# fastapi, uvicorn, pydantic, and sqlite-vec. Each is explained in the README.
+#
+# The macOS x86_64 pin is not a preference. onnxruntime ships NO macOS x86_64 wheel
+# after 1.23.2 — 1.24+ is Apple-Silicon only — so an unpinned install on an Intel Mac
+# resolves to something that cannot be installed, or (worse) silently picks a version
+# whose behaviour we never tested.
+numpy>=2.0,<3
+tokenizers==0.23.1
+onnxruntime==1.27.0; sys_platform != "darwin" or platform_machine != "x86_64"
+onnxruntime==1.23.2; sys_platform == "darwin" and platform_machine == "x86_64"

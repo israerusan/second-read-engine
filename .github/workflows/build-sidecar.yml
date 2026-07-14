@@ -1,0 +1,195 @@
+name: build-sidecar
+
+# Engine tags are `sidecar-vX.Y.Z`, deliberately distinct from the plugin tags (bare
+# X.Y.Z) so that one repo's release never triggers the other's (DESIGN 7.4). The plugin's
+# installPlan.mjs builds its download URL from exactly this prefix — if this changes,
+# every install 404s.
+on:
+  push:
+    tags: ["sidecar-v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: win-x64
+            os: windows-latest
+          - target: macos-arm64
+            os: macos-14
+          # onnxruntime ships NO macOS x86_64 wheel after 1.23.2 (1.24+ is arm64-only),
+          # and requirements.txt pins that via an environment marker. The macos-13 runner
+          # is on GitHub's retirement path: when it goes, this target ships the potion
+          # static build instead (the client already handles engine=="potion", dim 256).
+          - target: macos-x64
+            os: macos-13
+          # A binary built on ubuntu-latest (glibc 2.39) will not run on older distros.
+          # manylinux_2_28 sets the floor at glibc 2.28.
+          - target: linux-x64
+            os: ubuntu-latest
+            container: quay.io/pypa/manylinux_2_28_x86_64
+
+    steps:
+      - uses: actions/checkout@v5
+
+      # setup-python does not work inside the manylinux container; use its bundled CPython.
+      - name: Python (manylinux container)
+        if: matrix.container != ''
+        run: |
+          echo "/opt/python/cp312-cp312/bin" >> "$GITHUB_PATH"
+          # The manylinux image is minimal: neither zip nor unzip is present, and the
+          # packaging and round-trip steps below need both.
+          dnf install -y zip unzip
+
+      - uses: actions/setup-python@v6
+        if: matrix.container == ''
+        with:
+          python-version: "3.12"
+
+      - name: Install build deps
+        shell: bash
+        run: |
+          python -m pip install -U pip
+          pip install -r requirements-build.txt
+
+      - name: Fetch model weights (BUILD time — the engine never downloads at runtime)
+        shell: bash
+        run: python tools/fetch_model.py "${{ matrix.target }}"
+
+      - name: Build (onedir, no UPX)
+        shell: bash
+        run: pyinstaller sidecar.spec --noconfirm --clean --log-level=WARN
+
+      # Apple Silicon REFUSES to exec an arm64 binary whose signature is missing or
+      # broken — it is a kernel rule, not Gatekeeper, and the symptom is a bare
+      # "Killed: 9". PyInstaller already ad-hoc signs, but ANY post-processing that
+      # mutates bytes afterwards silently invalidates it. So we re-sign inside-out
+      # (.dylib/.so first, then the executable) and then VERIFY, which is the step that
+      # turns a broken release into a red build instead of a broken install.
+      # No --deep (deprecated, unreliable). No Apple account, no certificate: `--sign -`
+      # is ad-hoc and works on a bare runner.
+      - name: Ad-hoc codesign (macOS)
+        if: startsWith(matrix.os, 'macos')
+        run: |
+          find dist/embed-sidecar -type f \( -name '*.so' -o -name '*.dylib' \) \
+            -exec codesign --force --timestamp=none --sign - {} \;
+          codesign --force --timestamp=none --sign - dist/embed-sidecar/embed-sidecar
+          codesign --verify --verbose=2 dist/embed-sidecar/embed-sidecar
+
+      # Runs the whole suite against the source AND tests/test_frozen_binary.py against
+      # the artifact we just built: spawn it, handshake, index, query, shut down. A green
+      # unit suite says nothing about whether onnxruntime_pybind11_state can find its
+      # sibling DLLs in a frozen bundle; this does.
+      - name: Test (unit + frozen binary)
+        shell: bash
+        run: python -m pytest -v
+
+      - name: Package
+        shell: bash
+        run: |
+          cd dist
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            7z a "../embed-sidecar-${{ matrix.target }}.zip" embed-sidecar
+          else
+            # NOT `zip -y`. Symlinks are DEREFERENCED on purpose: the plugin extracts with
+            # fflate (a pure-JS unzipper, ~8 KB) rather than shelling out to `unzip`, and
+            # fflate does not create symlinks — a stored symlink would land on disk as a
+            # regular file containing its target's path, and the engine would not run.
+            # Dereferencing costs a few MB of duplicated dylib and is always correct.
+            zip -qr "../embed-sidecar-${{ matrix.target }}.zip" embed-sidecar
+          fi
+
+      # Round-trip the artifact the user will actually download. Packaging is where a
+      # macOS build dies: dereferencing symlinks, or any tool that rewrites bytes, can
+      # invalidate the code signature that was valid two steps ago — and the failure
+      # surfaces as "Killed: 9" on a stranger's laptop, not here. So unzip the real zip
+      # into a clean directory, re-verify the signature, and drive one RPC through it.
+      - name: Verify the packaged artifact (unzip, re-verify signature, drive one RPC)
+        shell: bash
+        run: |
+          set -e
+          mkdir -p roundtrip && cd roundtrip
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            7z x "../embed-sidecar-${{ matrix.target }}.zip" > /dev/null
+            EXE="embed-sidecar/embed-sidecar.exe"
+          else
+            unzip -q "../embed-sidecar-${{ matrix.target }}.zip"
+            EXE="embed-sidecar/embed-sidecar"
+            chmod +x "$EXE"
+          fi
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            codesign --verify --verbose=2 "$EXE"
+          fi
+          echo '{"id":1,"method":"embed","params":{"texts":["hello world"]}}' \
+            | "./$EXE" --stdio > out.json
+          cat out.json
+          python -c "
+          import json, sys, base64
+          frame = json.loads(open('out.json').read().splitlines()[0])
+          assert frame['id'] == 1, frame
+          result = frame['result']
+          assert result['dim'] == 384, result
+          assert result['n'] == 1, result
+          assert len(base64.b64decode(result['vectors'])) == 384 * 4
+          print('packaged artifact round-trips: OK')
+          "
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: embed-sidecar-${{ matrix.target }}
+          path: embed-sidecar-${{ matrix.target }}.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/sidecar-v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write # for build provenance
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: art
+          merge-multiple: true
+
+      # The plugin bakes these hashes into main.js (via pin-engine.mjs) and verifies the
+      # downloaded bytes against them BEFORE setting the exec bit. This file is the root
+      # of that chain — without it the plugin refuses to download at all.
+      - name: Checksums
+        run: |
+          cd art
+          sha256sum *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      # Obsidian's plugin scorecards are moving toward artifact attestation. Cheap here,
+      # and it is the only cryptographic link between "this tag" and "these bytes".
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: art/*.zip
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            art/*.zip
+            art/SHA256SUMS.txt
+          body: |
+            The Second Read semantic engine — a local, offline embedding sidecar.
+
+            It runs on your computer, opens no network connections, and is spawned and
+            stopped by the Second Read plugins. See the README for what it does and how
+            to build it yourself.
+
+            After publishing, pin these checksums into the plugins:
+
+                node scripts/pin-engine.mjs ${{ github.ref_name }}

@@ -1,0 +1,35 @@
+# Windows version resource. A .exe with no company/product/version metadata is itself
+# mildly suspicious to Defender's heuristics, and this is the cheapest of the AV
+# mitigations. PyInstaller reads this via EXE(version=...) in sidecar.spec.
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(1, 0, 0, 0),
+    prodvers=(1, 0, 0, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0),
+  ),
+  kids=[
+    StringFileInfo(
+      [
+        StringTable(
+          '040904B0',
+          [
+            StringStruct('CompanyName', 'Second Read'),
+            StringStruct('FileDescription', 'Second Read semantic engine (local, offline)'),
+            StringStruct('FileVersion', '1.0.0.0'),
+            StringStruct('InternalName', 'embed-sidecar'),
+            StringStruct('LegalCopyright', 'MIT licensed. See LICENSE.'),
+            StringStruct('OriginalFilename', 'embed-sidecar.exe'),
+            StringStruct('ProductName', 'Second Read semantic engine'),
+            StringStruct('ProductVersion', '1.0.0.0'),
+          ],
+        )
+      ]
+    ),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])]),
+  ],
+)
