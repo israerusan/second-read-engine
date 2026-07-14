@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import pytest
 
+from sidecar import index as index_module
 from sidecar.index import COMPACT_DEAD_RATIO, ChunkIndex
-from sidecar.jsonrpc import UNSUPPORTED, RpcError
+from sidecar.jsonrpc import BAD_REQUEST, UNSUPPORTED, Cancelled, RpcError
 
 from .conftest import FakeEmbedder
 
@@ -270,6 +273,168 @@ def test_preview_is_flattened_and_capped(tmp_path, embedder):
     hit = index.query("notes", embedder.encode([long_text]), k=1, min_score=0.0)[0][0]
     assert len(hit["preview"]) <= 160
     assert "\n" not in hit["preview"]
+
+
+# ------------------------------------------------- upsert is all-or-nothing
+
+
+def test_a_cancelled_upsert_leaks_no_rows(tmp_path, embedder):
+    """The designed hot path: every keystroke cancels the in-flight upsert.
+
+    Rows used to be allocated BEFORE the embed loop and the chunk metadata INSERTed after
+    it, with the connection in autocommit. So a cancel mid-embed left every allocated row
+    committed as consumed, referenced by nothing, and on no freelist: orphaned forever.
+
+    And the leak disabled its own remedy. ``maybe_compact()`` fires on
+    ``dead_rows / _rows``; leaked rows inflate the denominator and contribute nothing to
+    the numerator, so the more the index leaked the *less* likely compaction became.
+    ``vectors.f32`` grew without bound and ``query()``'s matmul ran over the zeroed
+    garbage on every single query, forever. Results stayed correct — which is exactly why
+    nobody would notice until the index was 150 MB of zeros.
+
+    Measured before the fix: 5 cancelled upserts of a 40-chunk note took ``_rows`` from
+    2 to 202. Two hundred leaked rows, 0/202 dead, ``maybe_compact() -> False``.
+    """
+    index = make_index(tmp_path, embedder)
+    index.upsert("notes", "seed.md", 1, chunks("seed one", "seed two"), embedder.encode)
+    assert index._rows == 2
+
+    body = chunks(*[f"paragraph number {i}" for i in range(40)])
+    batches = {"n": 0}
+
+    def cancel_part_way_through() -> None:
+        batches["n"] += 1
+        if batches["n"] > 1:  # let the first batch of 32 land, then supersede it
+            raise Cancelled()
+
+    for _ in range(5):
+        batches["n"] = 0
+        with pytest.raises(Cancelled):
+            index.upsert(
+                "notes", "big.md", 2, body, embedder.encode,
+                should_cancel=cancel_part_way_through, batch_size=32,
+            )
+
+    assert index._rows == 2, f"5 cancelled upserts leaked {index._rows - 2} rows"
+    assert index.total_chunks() == 2, "the cancelled note must not be half-written"
+    assert index.dead_rows() == 0
+    assert index.maybe_compact() is False
+
+    # And the state is not merely accounted for — it is genuinely unchanged.
+    assert index.query("notes", embedder.encode(["paragraph number 3"]), k=5, min_score=0.99)[0] == []
+    reopened = ChunkIndex(tmp_path / "idx", embedder.dim, embedder.engine, embedder.model)
+    assert reopened._rows == 2, "the leak was persisted to meta.rows and survived restarts"
+
+
+def test_an_embedder_that_dies_mid_upsert_leaves_no_partial_state(tmp_path, embedder):
+    """OOM, a model blowing up — same missing transaction, no cancel involved."""
+    index = make_index(tmp_path, embedder)
+    index.upsert("notes", "a.md", 1, chunks("one", "two"), embedder.encode)
+    before = index.total_chunks()
+
+    def die_on_the_second_batch(texts):  # noqa: ANN001, ANN202
+        if "paragraph number 32" in texts:
+            raise MemoryError("out of memory")
+        return embedder.encode(texts)
+
+    body = chunks(*[f"paragraph number {i}" for i in range(40)])
+    with pytest.raises(MemoryError):
+        index.upsert("notes", "big.md", 2, body, die_on_the_second_batch, batch_size=32)
+
+    assert index._rows == 2
+    assert index.total_chunks() == before
+    assert index.counts().get("notes") == {"chunks": 2, "notes": 1}, "big.md must not exist at all"
+
+
+def test_duplicate_ords_are_refused_before_anything_is_written(tmp_path, embedder):
+    """Two chunks at one ord violate ``chunks_ident``, and the violation used to land
+    HALF WAY THROUGH the write: one chunk committed, one row orphaned, the ``notes`` row
+    never written. The server turned the IntegrityError into a transient IO_ERROR, so the
+    client retried — against a note that was now permanently half-indexed."""
+    index = make_index(tmp_path, embedder)
+    body = [
+        {"key": "a" * 16, "ord": 0, "text": "first", "heading": ""},
+        {"key": "b" * 16, "ord": 0, "text": "second", "heading": ""},
+    ]
+
+    with pytest.raises(RpcError) as caught:
+        index.upsert("notes", "a.md", 1, body, embedder.encode)
+
+    assert caught.value.code == BAD_REQUEST
+    assert index._rows == 0, "nothing may be allocated for a request we refuse"
+    assert index.total_chunks() == 0
+    assert index.dead_rows() == 0
+    assert index.counts() == {}
+
+
+# --------------------------------------------------- compaction is detectable
+
+
+def test_a_compaction_torn_by_a_crash_is_detected_on_reopen(tmp_path, embedder, monkeypatch):
+    """``compact()`` renumbers two independent stores. A crash between them used to leave
+    ``vectors.f32`` on the new numbering and ``chunks.row`` on the old one — and nothing
+    downstream would ever notice. No error, no checksum, no epoch: every query would just
+    return confidently wrong neighbours, forever.
+
+    Here the machine dies in the one window that can still tear: the SQL renumbering has
+    committed and the vector file rename has not.
+    """
+    index = make_index(tmp_path, embedder)
+    index.upsert("notes", "a.md", 1, chunks(*[f"chunk {i}" for i in range(10)]), embedder.encode)
+    index.upsert("notes", "a.md", 2, chunks(*[f"chunk {i}" for i in range(8)]), embedder.encode)
+    assert index.dead_rows() == 2, "2 of 10 is under the ratio, so nothing has compacted yet"
+
+    real_replace = os.replace
+
+    def the_machine_goes_away(src, dst):  # noqa: ANN001, ANN202
+        if str(dst) == str(index.vec_path):
+            raise OSError("the machine went away")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(index_module.os, "replace", the_machine_goes_away)
+    with pytest.raises(OSError):
+        index.compact()  # the SQL renumbering has committed; the vector file has not moved
+    monkeypatch.undo()
+    index.close()
+
+    with pytest.raises(RpcError) as caught:
+        ChunkIndex(tmp_path / "idx", embedder.dim, embedder.engine, embedder.model)
+
+    assert caught.value.code == UNSUPPORTED
+    assert "Rebuild the index" in caught.value.message
+
+
+def test_a_failed_compaction_leaves_the_index_exactly_as_it_was(tmp_path, embedder, monkeypatch):
+    """The vector file is written LAST now, so a rolled-back compaction is a non-event.
+
+    In the old order ``os.replace`` landed the repacked vectors *before* the transaction
+    that renumbered the rows, so a ROLLBACK could not put them back: the index was left
+    torn, and silently.
+    """
+    index = make_index(tmp_path, embedder)
+    index.upsert("notes", "a.md", 1, chunks(*[f"chunk {i}" for i in range(10)]), embedder.encode)
+    index.upsert("notes", "a.md", 2, chunks(*[f"chunk {i}" for i in range(8)]), embedder.encode)
+    rows_before = index._rows
+    before = index.query("notes", embedder.encode(["chunk 3"]), k=1, min_score=0.0)[0]
+
+    def disk_full(*_args, **_kwargs) -> None:
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(index, "_set_meta", disk_full)  # fires inside compact's transaction
+    with pytest.raises(RuntimeError):
+        index.compact()
+    monkeypatch.undo()
+
+    assert not index.vec_path.with_suffix(".f32.tmp").exists(), "a failed compaction left a temp file"
+    assert index._rows == rows_before
+    assert index.dead_rows() == 2
+    assert index._meta_int("vec_generation", -1) == index._read_generation()
+    assert index.query("notes", embedder.encode(["chunk 3"]), k=1, min_score=0.0)[0] == before
+
+    # And it reopens without a false "rebuild the index" — nothing was torn.
+    index.close()
+    reopened = ChunkIndex(tmp_path / "idx", embedder.dim, embedder.engine, embedder.model)
+    assert reopened.total_chunks() == 8
 
 
 def test_vectors_are_l2_normalized_on_disk(tmp_path, embedder):

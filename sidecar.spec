@@ -39,8 +39,11 @@ for required in ("model.onnx", "tokenizer.json"):
         )
     datas.append((path, "assets"))
 
-# The static fallback is optional: it adds ~31 MB, and only the macOS-x64 build (once
-# the macos-13 runners retire) actually needs it. Bundle it if it was fetched.
+# The static fallback. CI fetches it for every target (`fetch_model.py <target> --potion`)
+# and it is what makes `PotionEmbedder` reachable in a shipped artifact at all — without
+# it, the escape hatch for "onnxruntime will not start on this machine" is dead code that
+# no user can ever reach. Still tolerated as absent so a local `pyinstaller sidecar.spec`
+# works after a bare `fetch_model.py` with no flags.
 for optional in ("potion.safetensors", "potion-tokenizer.json"):
     path = os.path.join(assets_dir, optional)
     if os.path.isfile(path):

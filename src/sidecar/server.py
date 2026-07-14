@@ -44,7 +44,14 @@ from .jsonrpc import (
     log,
     parse_request,
 )
-from .watchdog import Watchdog
+from .watchdog import POLL_SECONDS, Watchdog
+
+#: How long ``run()`` waits for the worker to drain and close the index after stdin EOF.
+#:
+#: If it is still going after this, we do NOT close the index behind its back: the worker
+#: may be inside ``_write_vector``, and dropping the memmap under it turns a slow shutdown
+#: into a torn write. We log and let the process exit; SQLite recovers its own WAL.
+WORKER_JOIN_SECONDS = 10.0
 
 #: How many chunks an upsert hands the embedder at a time.
 #:
@@ -74,6 +81,7 @@ class Server:
         writer: FrameWriter | None = None,
         embedder_factory: Callable[[], Embedder] = load_embedder,
         exit_process: Callable[[], None] | None = None,
+        watchdog_poll_seconds: float = POLL_SECONDS,
     ) -> None:
         self.version = version
         self.data_root = Path(data_root) if data_root is not None else assets.data_dir()
@@ -94,20 +102,58 @@ class Server:
         self._cancelled: set[int] = set()
         self._cancel_lock = threading.Lock()
         self._active_id: int | None = None
-        self._exit_code = 0
+        #: Every id the reader has accepted and the worker has not yet settled — queued
+        #: OR running. See :meth:`_accept`.
+        self._accepted: set[int] = set()
         self._stopping = threading.Event()
 
         self.watchdog = Watchdog(
             parent_pid,
             idle_exit_seconds,
             on_exit=lambda reason: log(f"Exiting: {reason}."),
+            # The idle clock is "nobody has asked us for anything", not "the pipe went
+            # quiet". A client that pipelines its first index dumps every frame into the
+            # pipe in milliseconds and then says nothing for the ~800 s the worker needs
+            # to grind through them — and the reader, which is the only thing that used to
+            # touch the clock, has been idle since second one. The watchdog would then
+            # os._exit(0) mid-embed and the user's first index would silently never
+            # finish. So: busy means busy.
+            is_busy=self._is_busy,
+            exit_process=self._exit_process,
+            poll_seconds=watchdog_poll_seconds,
         )
 
     # ------------------------------------------------------------ cancellation
 
+    def _is_busy(self) -> bool:
+        with self._cancel_lock:
+            return bool(self._accepted)
+
+    def _accept(self, request_id: int, method: str, params: dict[str, Any]) -> None:
+        """Hand a request to the worker.
+
+        The id joins ``_accepted`` **before** it joins the queue, and leaves ``_accepted``
+        only when the worker has settled it. That closes the window the old code had:
+        it decided "is this cancellable?" by peeking into the queue and comparing against
+        ``_active_id``, so a cancel that landed between ``queue.get()`` (the item is off
+        the queue) and ``_active_id = request_id`` (it is not yet active) found the id in
+        neither place, answered ``{"cancelled": false}``, and let a superseded 40-chunk
+        upsert run to completion — burning exactly the CPU the cancel path exists to save.
+        The clients cancel on every keystroke, so that window is hit, not theoretical.
+        """
+        with self._cancel_lock:
+            self._accepted.add(request_id)
+        self._queue.put((request_id, method, params))
+
+    def _settle(self, request_id: int) -> None:
+        with self._cancel_lock:
+            self._active_id = None
+            self._accepted.discard(request_id)
+            self._cancelled.discard(request_id)
+
     def _mark_cancelled(self, target: int) -> bool:
         with self._cancel_lock:
-            if target == self._active_id or any(target == qid for qid in self._queued_ids()):
+            if target in self._accepted:
                 self._cancelled.add(target)
                 return True
             # An id we have never seen, or one that already settled. Recording it anyway
@@ -115,19 +161,9 @@ class Server:
             # real race when the client cancels on every keystroke. So we say no.
             return False
 
-    def _queued_ids(self) -> list[int]:
-        # queue.Queue has no safe public iteration, but its mutex is what we would take
-        # anyway, and this is the only place that peeks.
-        with self._queue.mutex:
-            return [item[0] for item in list(self._queue.queue) if isinstance(item, tuple)]
-
     def _is_cancelled(self, request_id: int) -> bool:
         with self._cancel_lock:
             return request_id in self._cancelled
-
-    def _clear_cancel(self, request_id: int) -> None:
-        with self._cancel_lock:
-            self._cancelled.discard(request_id)
 
     def _checker(self, request_id: int) -> Callable[[], None]:
         def check() -> None:
@@ -159,11 +195,22 @@ class Server:
         try:
             self._read_loop()
         finally:
+            # The index — the sqlite connection AND the memmap — belongs to the worker.
+            # It is closed on the worker, by the worker, in response to _EOF. Closing it
+            # from here was two bugs at once: `sqlite3.connect` is check_same_thread, so
+            # `db.close()` raised ProgrammingError and the old `except sqlite3.Error:
+            # pass` in ChunkIndex ate it (the connection was simply never closed on the
+            # normal quit-Obsidian path); and if the join below timed out on a long
+            # upsert, the main thread went on to drop the memmap out from under a worker
+            # that was still writing into it.
             self._queue.put(_EOF)
-            worker.join(timeout=10)
-            if self.index is not None:
-                self.index.close()
-        return self._exit_code
+            worker.join(timeout=WORKER_JOIN_SECONDS)
+            if worker.is_alive():
+                log(
+                    f"The worker is still running after {WORKER_JOIN_SECONDS:.0f}s; leaving the "
+                    "index alone rather than pulling it out from under a write in progress."
+                )
+        return 0
 
     def _read_loop(self) -> None:
         for line in self._stdin:
@@ -202,17 +249,23 @@ class Server:
             # A genuinely slow shutdown is already covered without cancelling anything:
             # the client's shutdown deadline is 5 s and it has three independent kill
             # paths after that (kill(), stdin EOF, the parent-pid watchdog).
-            self._queue.put((request_id, method, params))
+            self._accept(request_id, method, params)
 
     def _worker(self) -> None:
         while True:
             item = self._queue.get()
             if item is _EOF:
+                # stdin closed. The index is ours; close it here, on the thread that
+                # opened it, before the process goes away.
+                self._close_index()
                 return
 
             request_id, method, params = item
             with self._cancel_lock:
                 self._active_id = request_id
+            # Work is activity. The reader touched the clock when this frame arrived, but
+            # on a pipelined first index that was minutes ago and the embedding is now.
+            self.watchdog.touch()
 
             try:
                 if self._is_cancelled(request_id):
@@ -225,18 +278,25 @@ class Server:
                 log(f"Unhandled error in {method}: {exc!r}")
                 self.writer.error(request_id, IO_ERROR, f"{type(exc).__name__}: {exc}")
             finally:
-                with self._cancel_lock:
-                    self._active_id = None
-                self._clear_cancel(request_id)
+                self._settle(request_id)
+                self.watchdog.touch()
 
             if method == "shutdown":
                 self._stopping.set()
-                if self.index is not None:
-                    self.index.close()
-                    self.index = None
+                self._close_index()
                 log("Shutting down.")
                 self._exit_process()
                 return
+
+    def _close_index(self) -> None:
+        """Worker thread only. See :meth:`sidecar.index.ChunkIndex.close`."""
+        index, self.index = self.index, None
+        if index is None:
+            return
+        try:
+            index.close()
+        except Exception as exc:  # noqa: BLE001 — a bad close must not stop the process exiting
+            log(f"Failed to close the index cleanly: {exc!r}")
 
     # ---------------------------------------------------------------- dispatch
 
@@ -329,6 +389,7 @@ class Server:
         if not isinstance(raw, list):
             raise RpcError(BAD_REQUEST, "upsert needs a chunks array.")
         chunks: list[dict[str, Any]] = []
+        seen_ords: set[int] = set()
         for item in raw:
             if not isinstance(item, dict):
                 raise RpcError(BAD_REQUEST, "Every chunk must be an object.")
@@ -339,6 +400,13 @@ class Server:
                 raise RpcError(BAD_REQUEST, "Every chunk needs a key.")
             if not isinstance(ord_, int) or isinstance(ord_, bool) or ord_ < 0:
                 raise RpcError(BAD_REQUEST, "Every chunk needs a non-negative integer ord.")
+            # `ord` is the note-relative position and the index's uniqueness key. A repeat
+            # is a malformed request, and it used to surface as an IntegrityError halfway
+            # through the write — reported to the client as a transient IO_ERROR, which it
+            # then retried, against a note that was now permanently half-written.
+            if ord_ in seen_ords:
+                raise RpcError(BAD_REQUEST, f"Two chunks share ord {ord_}. Chunk ords must be unique.")
+            seen_ords.add(ord_)
             if not isinstance(text, str):
                 raise RpcError(BAD_REQUEST, "Every chunk needs text.")
             chunks.append(

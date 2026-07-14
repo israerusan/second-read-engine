@@ -32,7 +32,7 @@ from typing import Any, Callable, Iterable, Sequence
 
 import numpy as np
 
-from .jsonrpc import IO_ERROR, UNSUPPORTED, RpcError
+from .jsonrpc import BAD_REQUEST, IO_ERROR, UNSUPPORTED, RpcError
 
 SCHEMA_VERSION = 1
 
@@ -98,6 +98,7 @@ class ChunkIndex:
 
         self.db_path = self.dir / "chunks.sqlite3"
         self.vec_path = self.dir / "vectors.f32"
+        self.gen_path = self.dir / "vectors.gen"
 
         self.db = sqlite3.connect(str(self.db_path), isolation_level=None)
         self.db.row_factory = sqlite3.Row
@@ -105,7 +106,9 @@ class ChunkIndex:
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.executescript(SCHEMA)
 
+        self._closed = False
         self._check_or_write_meta()
+        self._check_vector_generation()
 
         self._rows = int(self._meta_int("rows", 0))
         self._mm: np.memmap | None = None
@@ -145,6 +148,7 @@ class ChunkIndex:
             self._set_meta("model", self.model)
             self._set_meta("engine", self.engine)
             self._set_meta("rows", 0)
+            self._set_meta("vec_generation", 0)
             return
 
         if self._meta_int("schema_version", 0) != SCHEMA_VERSION:
@@ -162,6 +166,54 @@ class ChunkIndex:
                 f"This index holds {stored_dim}-dim {stored_model} ({stored_engine}) vectors, "
                 f"and this engine produces {self.dim}-dim {self.model} ({self.engine}) vectors. "
                 "They are not comparable. Rebuild the index.",
+            )
+
+    # ------------------------------------------------------ vector generation
+
+    def _read_generation(self) -> int:
+        """The generation of the vector file *as it exists on disk*.
+
+        A missing file means 0, which is what every index written before this counter
+        existed reports — and ``meta.vec_generation`` defaults to 0 too, so those
+        indexes read as consistent and are not forced to rebuild.
+        """
+        try:
+            return int(self.gen_path.read_text(encoding="ascii").strip() or 0)
+        except (OSError, ValueError):
+            return 0
+
+    def _write_generation(self, generation: int) -> None:
+        tmp = self.gen_path.with_suffix(".gen.tmp")
+        tmp.write_text(str(int(generation)), encoding="ascii")
+        os.replace(tmp, self.gen_path)
+
+    def _check_vector_generation(self) -> None:
+        """Refuse to open an index whose vector file and row numbering disagree.
+
+        ``compact()`` renumbers two independent stores: ``chunks.row`` in SQLite and the
+        row order inside ``vectors.f32``. A crash between them used to leave the two on
+        different numberings, and *nothing* downstream would ever notice: every query
+        would simply return confidently wrong neighbours, forever.
+
+        So SQL carries ``meta.vec_generation`` and the vector file carries a marker
+        beside it, and ``compact()`` writes the marker only after the SQL commit that
+        matches it. A mismatch means the machine died in that window. It is not
+        recoverable in place — but it IS detectable, and "rebuild the index" is a
+        recovery path this engine already has.
+
+        The ordering makes the check one-sided on purpose: it can cry wolf (a crash in
+        the microseconds between ``os.replace`` and the marker write is in fact
+        harmless, and still asks for a rebuild) but it can never miss a real tear.
+        """
+        stored = self._meta_int("vec_generation", 0)
+        on_disk = self._read_generation()
+        if stored != on_disk:
+            raise RpcError(
+                UNSUPPORTED,
+                f"This index was interrupted mid-compaction: its rows are numbered for "
+                f"vector-file generation {stored} and the vector file on disk is "
+                f"generation {on_disk}. Every search would return wrong results. "
+                "Rebuild the index.",
             )
 
     # --------------------------------------------------------------- vectors
@@ -288,7 +340,44 @@ class ChunkIndex:
         namespace — is NOT re-embedded: its vector is reused. That is the whole point
         of content-hashed chunk ids. Editing one paragraph of a 40-chunk note embeds
         one chunk, not forty, and moving a note embeds nothing at all.
+
+        **Three phases, and the order of them is the whole correctness argument.**
+
+        1. *Plan* — read-only. Work out which chunks are unchanged, which can borrow a
+           donor's vector, and which must be embedded. Nothing is written, so a donor
+           lookup can never read a row that a later allocation has already recycled out
+           from under it.
+        2. *Embed* — no database access at all. This is the long phase and the only
+           cancellable one: a superseding keystroke lands here.
+        3. *Commit* — one transaction. Rows are allocated, vectors are written, and
+           chunk metadata is INSERTed, all or nothing.
+
+        Allocation lives in phase 3, **after** the embed loop has succeeded, because an
+        allocation is a commitment: ``_alloc_row`` either bumps ``meta.rows`` or pops
+        the freelist and DELETEs the dead chunk that held the id. Doing that before the
+        embed and then dying in the embed (which is the *designed* hot path — every
+        keystroke cancels an in-flight upsert) left rows that nothing referenced and
+        nothing could reclaim: ``vectors.f32`` grew forever, and because
+        ``maybe_compact`` triggers on ``dead_rows / _rows``, the leaked rows inflated
+        the denominator and made compaction *less* likely the more the index leaked.
+
+        The transaction is the backstop for everything else that can fail mid-flight —
+        an IntegrityError, an OOM, an embedder blowing up — and ``self._rows`` is
+        restored by hand on rollback, because it is Python state mirroring ``meta.rows``
+        and SQLite cannot roll that back for us.
         """
+        seen_ords: set[int] = set()
+        for chunk in chunks:
+            ord_ = int(chunk["ord"])
+            if ord_ in seen_ords:
+                # The (ns, note, ord) unique index would reject the second one mid-write.
+                # Refuse before touching anything rather than half-writing the note.
+                raise RpcError(
+                    BAD_REQUEST,
+                    f"{note} has two chunks at ord {ord_}. Chunk ords must be unique within a note.",
+                )
+            seen_ords.add(ord_)
+
         existing = {
             int(r["ord"]): (int(r["row"]), str(r["key"]))
             for r in self.db.execute(
@@ -297,15 +386,13 @@ class ChunkIndex:
             )
         }
 
-        incoming_ords = {int(c["ord"]) for c in chunks}
-        stale = [row for ord_, (row, _key) in existing.items() if ord_ not in incoming_ords]
+        stale = [row for ord_, (row, _key) in existing.items() if ord_ not in seen_ords]
 
         embedded = 0
         skipped = 0
 
-        # Two passes: decide everything first, then embed. The plan must be fixed before
-        # any row is allocated, because a donor lookup reads a vector at a row that a
-        # later allocation could otherwise have already recycled out from under it.
+        # ---------------------------------------------------------- 1. plan (read-only)
+        refresh: list[tuple[int, dict[str, Any]]] = []
         plan: list[tuple[int, dict[str, Any], np.ndarray | None]] = []
         for chunk in chunks:
             ord_ = int(chunk["ord"])
@@ -314,10 +401,7 @@ class ChunkIndex:
 
             if prior is not None and prior[1] == key:
                 # Same content at the same position: metadata refresh only.
-                self.db.execute(
-                    "UPDATE chunks SET mtime = ?, heading = ?, preview = ? WHERE row = ?",
-                    (int(mtime), str(chunk.get("heading", "")), preview_of(chunk.get("text", "")), prior[0]),
-                )
+                refresh.append((prior[0], chunk))
                 skipped += 1
                 continue
 
@@ -336,62 +420,73 @@ class ChunkIndex:
 
             plan.append((row if row is not None else -1, chunk, vector))
 
-        # Rows are allocated only now, after the plan is fixed: allocating inside the
-        # loop above could hand a freelist row to one chunk while a donor lookup was
-        # still reading the vector at that row.
-        to_embed: list[tuple[int, dict[str, Any]]] = []
-        materialized: list[tuple[int, dict[str, Any], np.ndarray | None]] = []
-        for row, chunk, vector in plan:
-            actual = row if row >= 0 else self._alloc_row()
-            materialized.append((actual, chunk, vector))
-            if vector is None:
-                to_embed.append((actual, chunk))
-
+        # ------------------------------------------- 2. embed (cancellable, no database)
+        # Keyed by position in `plan`, not by row: no row exists yet.
+        to_embed = [i for i, (_row, _chunk, vector) in enumerate(plan) if vector is None]
         total = len(to_embed)
-        vectors: dict[int, np.ndarray] = {}
+        fresh: dict[int, np.ndarray] = {}
         for start in range(0, total, batch_size):
             if should_cancel is not None:
                 should_cancel()
             batch = to_embed[start : start + batch_size]
-            matrix = embed([str(c.get("text", "")) for _row, c in batch])
-            for offset, (row, _chunk) in enumerate(batch):
-                vectors[row] = matrix[offset]
+            matrix = embed([str(plan[i][1].get("text", "")) for i in batch])
+            for offset, i in enumerate(batch):
+                fresh[i] = matrix[offset]
             if on_progress is not None:
                 on_progress(min(start + len(batch), total), total)
         if total == 0 and on_progress is not None:
             on_progress(0, 0)
 
-        for row, chunk, vector in materialized:
-            vec = vector if vector is not None else vectors[row]
-            self._write_vector(row, vec)
-            self.db.execute(
-                "INSERT INTO chunks (row, ns, key, note, ord, mtime, heading, preview, dead) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0) "
-                "ON CONFLICT(row) DO UPDATE SET ns = excluded.ns, key = excluded.key, "
-                "note = excluded.note, ord = excluded.ord, mtime = excluded.mtime, "
-                "heading = excluded.heading, preview = excluded.preview, dead = 0",
-                (
-                    row,
-                    ns,
-                    str(chunk["key"]),
-                    note,
-                    int(chunk["ord"]),
-                    int(mtime),
-                    str(chunk.get("heading", "")),
-                    preview_of(chunk.get("text", "")),
-                ),
-            )
+        # --------------------------------------------------------- 3. commit (atomic)
+        rows_before = self._rows
+        self.db.execute("BEGIN")
+        try:
+            for row, chunk in refresh:
+                self.db.execute(
+                    "UPDATE chunks SET mtime = ?, heading = ?, preview = ? WHERE row = ?",
+                    (int(mtime), str(chunk.get("heading", "")), preview_of(chunk.get("text", "")), row),
+                )
 
-        self._free_rows(stale)
+            for i, (row, chunk, vector) in enumerate(plan):
+                actual = row if row >= 0 else self._alloc_row()
+                self._write_vector(actual, vector if vector is not None else fresh[i])
+                self.db.execute(
+                    "INSERT INTO chunks (row, ns, key, note, ord, mtime, heading, preview, dead) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0) "
+                    "ON CONFLICT(row) DO UPDATE SET ns = excluded.ns, key = excluded.key, "
+                    "note = excluded.note, ord = excluded.ord, mtime = excluded.mtime, "
+                    "heading = excluded.heading, preview = excluded.preview, dead = 0",
+                    (
+                        actual,
+                        ns,
+                        str(chunk["key"]),
+                        note,
+                        int(chunk["ord"]),
+                        int(mtime),
+                        str(chunk.get("heading", "")),
+                        preview_of(chunk.get("text", "")),
+                    ),
+                )
 
-        if chunks:
-            self.db.execute(
-                "INSERT INTO notes (ns, note, mtime, nchunks) VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(ns, note) DO UPDATE SET mtime = excluded.mtime, nchunks = excluded.nchunks",
-                (ns, note, int(mtime), len(chunks)),
-            )
-        else:
-            self.db.execute("DELETE FROM notes WHERE ns = ? AND note = ?", (ns, note))
+            self._free_rows(stale)
+
+            if chunks:
+                self.db.execute(
+                    "INSERT INTO notes (ns, note, mtime, nchunks) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(ns, note) DO UPDATE SET mtime = excluded.mtime, nchunks = excluded.nchunks",
+                    (ns, note, int(mtime), len(chunks)),
+                )
+            else:
+                self.db.execute("DELETE FROM notes WHERE ns = ? AND note = ?", (ns, note))
+
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            # meta.rows went back with the transaction; this is its Python mirror. The
+            # vectors written above are now unreferenced bytes in a file whose rows are
+            # free again — which is exactly what a free row is.
+            self._rows = rows_before
+            raise
 
         self.flush()
         self.maybe_compact()
@@ -540,7 +635,24 @@ class ChunkIndex:
         return True
 
     def compact(self) -> None:
-        """Rewrite ``vectors.f32`` and renumber ``chunks.row``, in one transaction."""
+        """Rewrite ``vectors.f32`` and renumber ``chunks.row``.
+
+        Two stores, one logical change, and no way to make the two writes one atom. So
+        the order is chosen to make every crash window either harmless or *detectable*:
+
+          1. Write the repacked vectors to a temp file. Nothing live has moved yet.
+          2. Commit the SQL renumbering **and** the bumped ``meta.vec_generation``.
+             If this rolls back, the temp file is discarded and both stores are exactly
+             as they were — the old failure mode, where the vector file had already been
+             replaced and could not be put back, is gone.
+          3. Rename the temp file over ``vectors.f32``, then write the generation marker
+             beside it.
+
+        A crash between 2 and 3 leaves ``meta.vec_generation`` ahead of the marker, and
+        ``_check_vector_generation`` refuses to open. That is the tear that used to be
+        silent: the vector file and the row numbering disagreeing, with every subsequent
+        query returning confidently wrong neighbours and nothing ever erroring.
+        """
         live = [int(r["row"]) for r in self.db.execute("SELECT row FROM chunks WHERE dead = 0 ORDER BY row")]
         assert self._mm is not None
 
@@ -548,12 +660,13 @@ class ChunkIndex:
         for new_row, old_row in enumerate(live):
             packed[new_row] = self._mm[old_row]
 
+        generation = self._meta_int("vec_generation", 0) + 1
+
         self.flush()
         self._mm = None
         tmp = self.vec_path.with_suffix(".f32.tmp")
         with open(tmp, "wb") as handle:
             handle.write(packed.tobytes())
-        os.replace(tmp, self.vec_path)
 
         self.db.execute("BEGIN")
         try:
@@ -567,22 +680,40 @@ class ChunkIndex:
                 [(-1 - new_row, old_row) for new_row, old_row in enumerate(live)],
             )
             self.db.execute("UPDATE chunks SET row = -1 - row WHERE row < 0")
+            self._set_meta("rows", len(live))
+            self._set_meta("vec_generation", generation)
             self.db.execute("COMMIT")
-        except Exception:
+        except BaseException:
             self.db.execute("ROLLBACK")
+            tmp.unlink(missing_ok=True)
+            self._open_vectors()  # remap the untouched original; the index is unchanged
             raise
 
+        os.replace(tmp, self.vec_path)
+        self._write_generation(generation)
+
         self._rows = len(live)
-        self._set_meta("rows", self._rows)
         self._capacity = 0
         self._open_vectors()
 
     # ----------------------------------------------------------------- close
 
     def close(self) -> None:
+        """Flush the vectors and close the database. **Worker thread only.**
+
+        ``sqlite3.connect`` defaults to ``check_same_thread=True`` and this connection is
+        created on the worker thread, so a ``close()`` from anywhere else raises
+        ``ProgrammingError``. That used to be caught by a bare ``except sqlite3.Error:
+        pass`` here — which meant the *normal* shutdown path (stdin EOF, i.e. the user
+        quit Obsidian) never actually closed the database, never checkpointed the WAL,
+        and left ``chunks.sqlite3-wal`` behind every single time, with nothing said.
+
+        A thread-affinity violation is a bug in the caller, not a runtime condition.
+        It raises now. :meth:`sidecar.server.Server` closes on the worker.
+        """
+        if self._closed:
+            return
+        self._closed = True
         self.flush()
         self._mm = None
-        try:
-            self.db.close()
-        except sqlite3.Error:
-            pass
+        self.db.close()

@@ -16,6 +16,7 @@ import time
 import numpy as np
 import pytest
 
+from sidecar import server as server_module
 from sidecar.jsonrpc import (
     BAD_REQUEST,
     NOT_OPEN,
@@ -286,6 +287,39 @@ def test_embed_of_nothing_is_an_empty_matrix_not_an_error(tmp_path):
     assert base64.b64decode(result["vectors"]) == b""
 
 
+def test_duplicate_ords_are_a_bad_request_not_a_retryable_io_error(tmp_path):
+    """A malformed request must be told so, once — not half-applied and then retried.
+
+    Two chunks at one ord violate ``chunks_ident``, and the IntegrityError used to land
+    half way through the write. ``server.py``'s blanket handler turned it into an
+    ``IO_ERROR``, which the client reads as transient and retries — against a note whose
+    index entry is now permanently half-written. The next upsert of that note must find
+    the index clean.
+    """
+    body = [
+        {"key": "1111111111111111", "ord": 0, "text": "first", "heading": ""},
+        {"key": "2222222222222222", "ord": 0, "text": "second, at the same ord", "heading": ""},
+    ]
+    good = [{"key": "3333333333333333", "ord": 0, "text": "the real content", "heading": ""}]
+    pipe = drive(
+        tmp_path,
+        [
+            {"id": 1, "method": "open", "params": {"vaultKey": VAULT}},
+            {"id": 2, "method": "upsert", "params": {"ns": "notes", "note": "a.md", "mtime": 1, "chunks": body}},
+            {"id": 3, "method": "stats", "params": {}},
+            {"id": 4, "method": "upsert", "params": {"ns": "notes", "note": "a.md", "mtime": 1, "chunks": good}},
+        ],
+    )
+
+    error = pipe.by_id(2)["error"]
+    assert error["code"] == BAD_REQUEST, f"a client must not retry this: {error}"
+    assert "ord" in error["message"]
+
+    assert pipe.by_id(3)["result"]["ns"] == {}, "the refused upsert must have written nothing"
+    assert pipe.by_id(3)["result"]["deadRows"] == 0
+    assert pipe.by_id(4)["result"] == {"embedded": 1, "skipped": 0, "removed": 0}
+
+
 def test_unknown_method_and_bad_namespace_are_bad_request(tmp_path):
     pipe = drive(
         tmp_path,
@@ -393,6 +427,123 @@ def test_cancelling_an_unknown_id_reports_false(tmp_path):
     pipe = drive(tmp_path, [{"id": 1, "method": "cancel", "params": {"for": 999}}, {"id": 2, "method": "health"}])
     assert pipe.by_id(1)["result"] == {"cancelled": False}
     assert pipe.by_id(2)["result"]["ok"] is True
+
+
+def test_a_cancel_that_lands_between_the_dequeue_and_the_dispatch_is_honoured(tmp_path):
+    """The window the old code could not see into.
+
+    The worker used to decide "is this id cancellable?" by looking in two places: the
+    queue, and ``_active_id``. Between ``queue.get()`` returning (the item is off the
+    queue) and ``_active_id = request_id`` (it is not yet active) the id was in NEITHER,
+    so a cancel arriving right there was answered ``{"cancelled": false}`` and the request
+    ran to completion, un-cancellable. The clients cancel on every keystroke, so a
+    superseded 40-chunk upsert burned exactly the CPU the cancel path exists to save.
+
+    This reproduces the window directly rather than hoping to hit it: accept a request the
+    way the reader does, take it off the queue the way the worker does, and stop there.
+    """
+    server = Server(
+        version="1.0.0",
+        data_root=tmp_path,
+        stdin=io.BytesIO(b""),
+        writer=FrameWriter(Pipe()),
+        embedder_factory=FakeEmbedder,
+        exit_process=lambda: None,
+    )
+
+    server._accept(7, "upsert", {})
+    assert server._mark_cancelled(7) is True, "a queued request is cancellable"
+
+    item = server._queue.get()  # off the queue, not yet active — the race window
+    assert item[0] == 7
+    assert server._mark_cancelled(7) is True, "a dequeued-but-not-yet-active request must still cancel"
+
+    server._settle(7)
+    assert server._mark_cancelled(7) is False, "a settled request is not cancellable"
+    assert server._mark_cancelled(999) is False, "an id we have never seen is not cancellable"
+
+
+# ------------------------------------------------------------------- teardown
+
+
+def test_stdin_eof_actually_closes_the_database(tmp_path):
+    """The normal shutdown path — the user quit Obsidian — never closed the connection.
+
+    ``sqlite3.connect`` is ``check_same_thread=True`` and the connection is created on the
+    **worker** thread (``open`` is queued like everything else). ``Server.run()``'s
+    ``finally`` called ``index.close()`` on the **reader** thread, sqlite raised
+    ``ProgrammingError``, and ``ChunkIndex.close``'s ``except sqlite3.Error: pass``
+    swallowed it. The database was never closed and the WAL was never checkpointed — so
+    ``chunks.sqlite3-wal`` was left behind on every single quit, which is the observable
+    fingerprint asserted here.
+    """
+    pipe = Pipe()
+    body = [{"key": "1111111111111111", "ord": 0, "text": "content", "heading": ""}]
+    lines = b"".join(
+        json.dumps(r).encode("utf-8") + b"\n"
+        for r in [
+            {"id": 1, "method": "open", "params": {"vaultKey": VAULT}},
+            {"id": 2, "method": "upsert", "params": {"ns": "notes", "note": "a.md", "mtime": 1, "chunks": body}},
+        ]
+    )
+    server = Server(
+        version="1.0.0",
+        data_root=tmp_path,
+        stdin=io.BytesIO(lines),  # EOF right after the upsert: the user quit
+        writer=FrameWriter(pipe),
+        embedder_factory=FakeEmbedder,
+        exit_process=lambda: None,
+    )
+    server.run()
+
+    assert pipe.by_id(2)["result"]["embedded"] == 1
+    db = tmp_path / "index" / VAULT / "chunks.sqlite3"
+    assert db.is_file()
+    assert not db.with_name(db.name + "-wal").exists(), "the WAL was never checkpointed: db.close() never ran"
+    assert server.index is None, "the worker owns the index and must have closed it"
+
+
+def test_a_worker_that_is_still_writing_does_not_have_its_index_yanked(tmp_path, monkeypatch):
+    """``worker.join(timeout=10)`` can time out on a long upsert. The main thread then went
+    on to ``index.close()``, which sets ``_mm = None`` — while the worker was inside
+    ``_write_vector``. The assert there fails, the blanket handler tries to answer on an
+    already-dead stdout, and the in-flight upsert is torn down mid-write.
+
+    The index belongs to the worker. If the worker is still holding it, nobody else takes
+    it away.
+    """
+    monkeypatch.setattr(server_module, "WORKER_JOIN_SECONDS", 0.2)
+
+    release = threading.Event()
+
+    class WedgedEmbedder(FakeEmbedder):
+        def encode(self, texts):  # noqa: ANN001, ANN201
+            release.wait(20)
+            return super().encode(texts)
+
+    body = [{"key": f"{i:016x}", "ord": i, "text": f"chunk {i}", "heading": ""} for i in range(4)]
+    lines = b"".join(
+        json.dumps(r).encode("utf-8") + b"\n"
+        for r in [
+            {"id": 1, "method": "open", "params": {"vaultKey": VAULT}},
+            {"id": 2, "method": "upsert", "params": {"ns": "notes", "note": "a.md", "mtime": 1, "chunks": body}},
+        ]
+    )
+    server = Server(
+        version="1.0.0",
+        data_root=tmp_path,
+        stdin=io.BytesIO(lines),
+        writer=FrameWriter(Pipe()),
+        embedder_factory=WedgedEmbedder,
+        exit_process=lambda: None,
+    )
+    try:
+        server.run()  # stdin EOF; the worker is wedged in the model and outlives the join
+
+        assert server.index is not None, "the main thread closed an index the worker is still using"
+        assert server.index._mm is not None, "the memmap was pulled out from under a live write"
+    finally:
+        release.set()
 
 
 class _BlockingStdin(io.RawIOBase):

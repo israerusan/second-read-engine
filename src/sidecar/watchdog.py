@@ -67,30 +67,60 @@ def parent_is_alive(pid: int) -> bool:
 
 
 class Watchdog:
-    """One daemon thread that owns both the parent check and the idle timer."""
+    """One daemon thread that owns both the parent check and the idle timer.
+
+    ``idle`` means *nobody has asked us for anything*, and it is emphatically NOT "the
+    pipe went quiet". Those came apart on the one path that matters most: the first index
+    of a large vault. The client pipelines every frame into the pipe, the reader drains it
+    in milliseconds, and the worker then grinds for ~800 s — during which the pipe is
+    silent. With the idle clock touched only by the reader, ``--idle-exit 600`` fired at
+    t=600 s *mid-embed*: every outstanding request died unanswered, the parent saw a dead
+    pipe, and the user's first index simply never finished, with no error anywhere.
+
+    So the idle branch asks ``is_busy()`` — is there a request queued or running? — and
+    refuses to leave while there is work in the building.
+    """
 
     def __init__(
         self,
         parent_pid: int,
         idle_exit_seconds: float,
         on_exit: Callable[[str], None] | None = None,
+        is_busy: Callable[[], bool] | None = None,
+        exit_process: Callable[[], None] | None = None,
+        poll_seconds: float = POLL_SECONDS,
     ) -> None:
         self.parent_pid = int(parent_pid)
         self.idle_exit_seconds = float(idle_exit_seconds)
+        self.poll_seconds = float(poll_seconds)
         self._on_exit = on_exit
+        self._is_busy = is_busy
+        # Injectable so a test can watch the watchdog decide to leave without taking
+        # pytest down with it. In production this is os._exit, and it must be: a
+        # SystemExit raised on a daemon thread does not stop the process, and we may be
+        # sitting inside a blocking stdin.readline() that no exception will interrupt.
+        self._exit_process = exit_process if exit_process is not None else (lambda: os._exit(0))
         self._last_activity = time.monotonic()
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
     def touch(self) -> None:
-        """Called on every request. Resets the idle clock."""
+        """Called when a request arrives AND while the worker is working on one."""
         with self._lock:
             self._last_activity = time.monotonic()
 
     def idle_seconds(self) -> float:
         with self._lock:
             return time.monotonic() - self._last_activity
+
+    def busy(self) -> bool:
+        if self._is_busy is None:
+            return False
+        try:
+            return bool(self._is_busy())
+        except Exception:  # noqa: BLE001 — a broken predicate must not strand the process
+            return False
 
     def start(self) -> None:
         if self.parent_pid <= 0 and self.idle_exit_seconds <= 0:
@@ -102,11 +132,11 @@ class Watchdog:
         self._stop.set()
 
     def _run(self) -> None:
-        while not self._stop.wait(POLL_SECONDS):
+        while not self._stop.wait(self.poll_seconds):
             if self.parent_pid > 0 and not parent_is_alive(self.parent_pid):
                 self._leave(f"parent process {self.parent_pid} is gone")
                 return
-            if 0 < self.idle_exit_seconds <= self.idle_seconds():
+            if 0 < self.idle_exit_seconds <= self.idle_seconds() and not self.busy():
                 self._leave(f"idle for {self.idle_exit_seconds:.0f}s")
                 return
 
@@ -116,4 +146,4 @@ class Watchdog:
                 self._on_exit(reason)
             except Exception:  # noqa: BLE001 — nothing may prevent the exit
                 pass
-        os._exit(0)
+        self._exit_process()

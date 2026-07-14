@@ -224,13 +224,23 @@ class PotionEmbedder:
 
 
 def load_embedder() -> Embedder:
-    """Load the default backend; fall back to potion; fail loudly if neither is present.
+    """Load the default backend; fall back to potion; fail loudly if neither can load.
 
     Order matters: ORT is tried first and its failure is *logged, not raised*, because
     a machine with an unsupported CPU (no AVX, an ancient VM) is exactly the case the
-    fallback exists for. If neither backend can load, that is a build error, not a
-    runtime condition — the weights are bundled, so their absence means the artifact
-    was assembled wrong, and the client must be told rather than served zero vectors.
+    fallback exists for.
+
+    If neither backend loads, the message must say **which** thing went wrong, and the
+    two are not the same thing at all:
+
+      * The weights are absent → the artifact was assembled wrong. A packaging bug.
+      * The weights are there and onnxruntime refused to start → the user's machine.
+
+    The old code printed the packaging-bug text for both, which meant that the one case
+    the fallback exists for — ORT failing to init — told the user and the next engineer a
+    flat lie, and sent them looking for a missing file that was sitting right there. The
+    real ORT exception is now carried into the message rather than left in a stderr line
+    nobody reads.
     """
     from .jsonrpc import log
 
@@ -240,14 +250,27 @@ def load_embedder() -> Embedder:
     potion_weights = root / assets.POTION_WEIGHTS
     potion_tokenizer = root / assets.POTION_TOKENIZER
 
+    onnx_failure: Exception | None = None
     if onnx_model.is_file() and onnx_tokenizer.is_file():
         try:
             return OnnxEmbedder(onnx_model, onnx_tokenizer)
         except Exception as exc:  # noqa: BLE001 — any ORT init failure is a fallback trigger
+            onnx_failure = exc
             log(f"onnxruntime failed to initialize ({exc!r}); trying the static fallback.")
 
     if potion_weights.is_file() and potion_tokenizer.is_file():
+        if onnx_failure is not None:
+            log(f"Falling back to the static {POTION_NAME} embedder.")
         return PotionEmbedder(potion_weights, potion_tokenizer)
+
+    if onnx_failure is not None:
+        raise RpcError(
+            MODEL_ERROR,
+            f"onnxruntime would not start on this machine: {onnx_failure!r}. "
+            "The model weights are present; this is not a packaging problem. "
+            f"The static fallback ({assets.POTION_WEIGHTS}) is not bundled in this build, "
+            "so there is no other backend to try.",
+        )
 
     raise RpcError(
         MODEL_ERROR,
