@@ -41,14 +41,19 @@ jobs:
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
-      # setup-python does not work inside the manylinux container; use its bundled CPython.
+      # setup-python does not work inside the manylinux container, and the /opt/python
+      # builds there are STATIC (no libpython3.12.so) — PyInstaller refuses those with
+      # "Python was built without a shared library". So use the container's distro
+      # CPython, which ships libpython3.12.so.1.0 and is linked against the image's
+      # glibc 2.28, preserving the old-distro floor this container exists to set.
       - name: Python (manylinux container)
         if: matrix.container != ''
         run: |
-          echo "/opt/python/cp312-cp312/bin" >> "$GITHUB_PATH"
-          # The manylinux image is minimal: neither zip nor unzip is present, and the
-          # packaging and round-trip steps below need both.
-          dnf install -y zip unzip
+          # zip/unzip: the manylinux image ships neither, and the packaging and
+          # round-trip steps below need both. python3.12-devel carries the shared lib.
+          dnf install -y python3.12 python3.12-devel zip unzip
+          ln -sf /usr/bin/python3.12 /usr/local/bin/python
+          echo "/usr/local/bin" >> "$GITHUB_PATH"
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         if: matrix.container == ''

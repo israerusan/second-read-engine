@@ -63,21 +63,36 @@ def test_the_idle_timer_does_not_fire_while_there_is_work_in_the_building():
 
 
 def test_the_worker_touching_the_clock_is_what_keeps_a_long_index_alive():
-    """Belt and braces: even without `is_busy`, doing work counts as activity."""
+    """Belt and braces: even without `is_busy`, doing work counts as activity.
+
+    The proof requires two things at once: each gap between touches must stay UNDER the
+    idle deadline (or the watchdog fires and the test is wrong about the watchdog), and
+    the total run must exceed the deadline (or the test would pass even if touch() did
+    nothing, because we never reached the deadline at all). That makes it inherently
+    timing-sensitive, so the margins must be generous: a loaded CI runner routinely turns
+    a short sleep into a much longer one, and an earlier 3x margin (touch every ~17 ms
+    against a 50 ms deadline) flaked on the macOS runner with a spurious "idle for 0s".
+    Here the deadline is 500 ms and touches are 50 ms apart — a 10x margin, ~450 ms of
+    absolute headroom — while 15 touches span 750 ms, comfortably past the deadline. Do
+    not tighten these back toward VERY_SHORT; the point is robustness, not speed."""
+    idle_deadline = 0.5
+    touch_gap = idle_deadline / 10
+    touches = 15  # 15 * 50 ms = 750 ms of activity, past the 500 ms idle deadline
+
     exits: list[str] = []
     watchdog = Watchdog(
         parent_pid=0,
-        idle_exit_seconds=VERY_SHORT,
+        idle_exit_seconds=idle_deadline,
         on_exit=exits.append,
         exit_process=lambda: None,
         poll_seconds=0.01,
     )
     watchdog.start()
 
-    for _ in range(8):
+    for _ in range(touches):
         watchdog.touch()
-        time.sleep(VERY_SHORT / 3)
-    assert exits == []
+        time.sleep(touch_gap)
+    assert exits == [], "touch() keeps resetting the idle clock, so a working engine never leaves"
     watchdog.stop()
 
 
