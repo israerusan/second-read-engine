@@ -26,12 +26,17 @@ jobs:
             os: windows-latest
           - target: macos-arm64
             os: macos-14
-          # onnxruntime ships NO macOS x86_64 wheel after 1.23.2 (1.24+ is arm64-only),
-          # and requirements.txt pins that via an environment marker. The macos-13 runner
-          # is on GitHub's retirement path: when it goes, this target ships the potion
-          # static build instead (the client already handles engine=="potion", dim 256).
-          - target: macos-x64
-            os: macos-13
+          # macos-x64 (Intel Mac) is DELIBERATELY not built here. It can only build on the
+          # macos-13 runner — onnxruntime ships no macOS x86_64 wheel after 1.23.2, and
+          # macos-13 is GitHub's last Intel macOS image and on the retirement path — and in
+          # practice that runner now queues for hours or never starts, blocking the whole
+          # release on a shrinking platform (Apple has not sold an Intel Mac since ~2023).
+          # So 0.1.0 ships win-x64 / macos-arm64 / linux-x64, and Intel Macs get no engine
+          # until a later point release re-adds this target, most likely as the potion
+          # static build (the client already handles engine=="potion", dim 256) built under
+          # Rosetta on an Apple-Silicon runner. The plugin must degrade gracefully when no
+          # engine exists for the user's platform — Pro semantic features unavailable, the
+          # rest of the plugin unaffected.
           # A binary built on ubuntu-latest (glibc 2.39) will not run on older distros.
           # manylinux_2_28 sets the floor at glibc 2.28.
           - target: linux-x64
