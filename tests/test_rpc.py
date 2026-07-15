@@ -515,35 +515,48 @@ def test_a_worker_that_is_still_writing_does_not_have_its_index_yanked(tmp_path,
     monkeypatch.setattr(server_module, "WORKER_JOIN_SECONDS", 0.2)
 
     release = threading.Event()
+    entered = threading.Event()
 
     class WedgedEmbedder(FakeEmbedder):
         def encode(self, texts):  # noqa: ANN001, ANN201
+            entered.set()  # the worker is now INSIDE the write, holding the index
             release.wait(20)
             return super().encode(texts)
 
     body = [{"key": f"{i:016x}", "ord": i, "text": f"chunk {i}", "heading": ""} for i in range(4)]
-    lines = b"".join(
-        json.dumps(r).encode("utf-8") + b"\n"
-        for r in [
-            {"id": 1, "method": "open", "params": {"vaultKey": VAULT}},
-            {"id": 2, "method": "upsert", "params": {"ns": "notes", "note": "a.md", "mtime": 1, "chunks": body}},
+    # A blocking stdin, not a BytesIO: an EOF right after the frames would let the main
+    # thread reach its worker.join() while the worker is still starting up — on a loaded
+    # runner it had not yet processed even the `open`, so `self.index` was None and the
+    # assertion failed for the wrong reason (a thread-startup race, not the bug under
+    # test). Instead we hold stdin open, wait until the worker is provably wedged inside
+    # encode() with the index open, and only THEN end stdin, so the join races nothing.
+    stdin = _BlockingStdin(
+        [
+            json.dumps({"id": 1, "method": "open", "params": {"vaultKey": VAULT}}).encode() + b"\n",
+            json.dumps({"id": 2, "method": "upsert", "params": {"ns": "notes", "note": "a.md", "mtime": 1, "chunks": body}}).encode() + b"\n",
         ]
     )
     server = Server(
         version="1.0.0",
         data_root=tmp_path,
-        stdin=io.BytesIO(lines),
+        stdin=stdin,
         writer=FrameWriter(Pipe()),
         embedder_factory=WedgedEmbedder,
         exit_process=lambda: None,
     )
+    thread = threading.Thread(target=server.run, name="server-run", daemon=True)
+    thread.start()
     try:
-        server.run()  # stdin EOF; the worker is wedged in the model and outlives the join
+        assert entered.wait(10), "the upsert never reached the model; the test proves nothing"
+        stdin.close()  # stdin EOF -> read loop ends -> the join times out with the worker wedged
+        thread.join(timeout=10)
+        assert not thread.is_alive(), "run() never returned after stdin closed"
 
         assert server.index is not None, "the main thread closed an index the worker is still using"
         assert server.index._mm is not None, "the memmap was pulled out from under a live write"
     finally:
         release.set()
+        thread.join(timeout=10)
 
 
 class _BlockingStdin(io.RawIOBase):

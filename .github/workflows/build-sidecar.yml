@@ -50,8 +50,10 @@ jobs:
         if: matrix.container != ''
         run: |
           # zip/unzip: the manylinux image ships neither, and the packaging and
-          # round-trip steps below need both. python3.12-devel carries the shared lib.
-          dnf install -y python3.12 python3.12-devel zip unzip
+          # round-trip steps below need both. python3.12-devel carries the shared lib;
+          # python3.12-pip is a separate rpm on RHEL/AlmaLinux (the interpreter ships
+          # without pip, so `python -m pip` is "No module named pip" without it).
+          dnf install -y python3.12 python3.12-devel python3.12-pip zip unzip
           ln -sf /usr/bin/python3.12 /usr/local/bin/python
           echo "/usr/local/bin" >> "$GITHUB_PATH"
 
