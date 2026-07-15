@@ -98,6 +98,46 @@ jobs:
           codesign --force --timestamp=none --sign - dist/embed-sidecar/embed-sidecar
           codesign --verify --verbose=2 dist/embed-sidecar/embed-sidecar
 
+      # The Linux wheels of our compiled deps (HuggingFace tokenizers' Rust extension links
+      # native-tls; macOS/Windows use SecureTransport/SChannel and bundle no OpenSSL at all)
+      # drag the system OpenSSL 1.1 into the bundle as a NEEDED dependency — which the
+      # Python-module excludes in sidecar.spec cannot reach, and which breaks the "no
+      # network" guarantee (tests/test_no_network.py) on Linux only. The engine never makes
+      # a TLS call: weights are bundled, transport is a pipe, and the only OpenSSL-using code
+      # path (tokenizers' HTTP downloader) is never entered. So remove the NEEDED entries
+      # (not just the files — a hidden-but-still-NEEDED lib would resolve against the
+      # container's /usr/lib64 and false-green here while failing on a user's machine) and
+      # delete the libraries. The round-trip step below then loads the stripped binary and
+      # drives a real RPC, so a wrongly-removed dependency turns the build red, not a broken
+      # install. Runs BEFORE the test step so test_no_network inspects the cleaned bundle.
+      - name: Strip the TLS stack (Linux)
+        if: matrix.container != ''
+        shell: bash
+        run: |
+          set -e
+          cd dist/embed-sidecar
+          if command -v patchelf >/dev/null 2>&1; then
+            echo "Removing NEEDED OpenSSL entries from bundled shared objects:"
+            found=0
+            while IFS= read -r so; do
+              needed=$(patchelf --print-needed "$so" 2>/dev/null | grep -E 'libssl|libcrypto' || true)
+              if [ -n "$needed" ]; then
+                found=1
+                echo "  $so needs: $(echo "$needed" | tr '\n' ' ')"
+                for lib in $needed; do patchelf --remove-needed "$lib" "$so" || true; done
+              fi
+            done < <(find . -type f -name '*.so*')
+            if [ "$found" = 0 ]; then
+              echo "  (none — the OpenSSL libs were stray copies, not NEEDED deps)"
+            fi
+          else
+            echo "WARNING: patchelf not found; deleting the OpenSSL files without removing NEEDED entries."
+            echo "If any bundled .so genuinely NEEDs them, the round-trip step will fail — which is correct."
+          fi
+          echo "Deleting the TLS libraries from the bundle:"
+          find . \( -name 'libssl*' -o -name 'libcrypto*' -o -name '.libssl*' \
+            -o -name '.libcrypto*' -o -name '_ssl*.so' -o -name '_hashlib*.so' \) -print -delete
+
       # Runs the whole suite against the source AND tests/test_frozen_binary.py against
       # the artifact we just built: spawn it, handshake, index, query, shut down. A green
       # unit suite says nothing about whether onnxruntime_pybind11_state can find its
