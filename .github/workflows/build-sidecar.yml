@@ -115,6 +115,12 @@ jobs:
         shell: bash
         run: |
           set -e
+          # The manylinux image does not ship patchelf on PATH; its PyPI package is a
+          # self-contained Linux binary, so bootstrap it here rather than fight dnf/EPEL.
+          if ! command -v patchelf >/dev/null 2>&1; then
+            echo "patchelf not on PATH; installing the PyPI binary"
+            python -m pip install --quiet patchelf || true
+          fi
           cd dist/embed-sidecar
           if command -v patchelf >/dev/null 2>&1; then
             echo "Removing NEEDED OpenSSL entries from bundled shared objects:"

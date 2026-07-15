@@ -96,12 +96,29 @@ def test_the_worker_touching_the_clock_is_what_keeps_a_long_index_alive():
     watchdog.stop()
 
 
+#: Per embed batch. 300 chunks / EMBED_BATCH (32) ≈ 10 batches with no touch() between
+#: them, so the grind runs ≈ 1 s — far past PIPELINE_IDLE_DEADLINE, which is the point: for
+#: that whole second the idle clock is past the deadline and is_busy() is the ONLY thing
+#: keeping the engine open.
+GRIND_PER_BATCH = 0.1
+
+
 class GrindingEmbedder(FakeEmbedder):
-    """A worker that takes real time, like a real vault. Every batch outlives the idle deadline."""
+    """A worker that takes real time, like a real vault. The grind outlives the idle deadline."""
 
     def encode(self, texts):  # noqa: ANN001, ANN201
-        time.sleep(VERY_SHORT * 1.5)
+        time.sleep(GRIND_PER_BATCH)
         return super().encode(texts)
+
+
+#: NOT VERY_SHORT. A 50 ms deadline let the idle timer fire AFTER the last request settled
+#: but BEFORE the process finished exiting — the index close / WAL checkpoint of 300 chunks
+#: outran 50 ms on the slow manylinux container (Linux-only; win/macOS passed). That window
+#: is is_busy()==False by definition (all work done) so touch/is_busy cannot cover it; the
+#: only robust fix is a deadline the shutdown cannot exceed. 0.5 s clears it comfortably
+#: while staying well under the ≈1 s grind, so the mid-index proof is untouched. Production
+#: uses 600 s, so this window never matters there.
+PIPELINE_IDLE_DEADLINE = 0.5
 
 
 def test_a_pipelined_first_index_is_not_killed_by_the_idle_watchdog(tmp_path):
@@ -109,7 +126,8 @@ def test_a_pipelined_first_index_is_not_killed_by_the_idle_watchdog(tmp_path):
 
     The reader drains the whole of stdin before the worker has finished the first batch, so
     the read loop's `touch()` — the only one there used to be — happens once, at t≈0. The
-    idle deadline here is 50 ms and the work takes well over a second.
+    work then runs ≈1 s with the idle clock long past the deadline, and only is_busy() (the
+    id sits in `_accepted` from _accept to _settle) keeps the engine from exiting mid-embed.
     """
     pipe = Pipe()
     body = [{"key": f"{i:016x}", "ord": i, "text": f"chunk number {i}", "heading": ""} for i in range(300)]
@@ -124,7 +142,7 @@ def test_a_pipelined_first_index_is_not_killed_by_the_idle_watchdog(tmp_path):
     server = Server(
         version="1.0.0",
         data_root=tmp_path,
-        idle_exit_seconds=VERY_SHORT,
+        idle_exit_seconds=PIPELINE_IDLE_DEADLINE,
         stdin=io.BytesIO(lines),
         writer=FrameWriter(pipe),
         embedder_factory=GrindingEmbedder,
